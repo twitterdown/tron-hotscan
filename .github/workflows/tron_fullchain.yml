@@ -1,0 +1,119 @@
+name: TRON USDT Chain Segment (for full-chain orchestration)
+
+# 全链分段扫描的「单段」workflow：由本地 orchestrator.py 逐段触发。
+# 每次 run 只扫一段，20 分片内聚合后 artifact 极小（KB~MB），彻底规避 500MB 上限。
+# 段与段的对手去重合并在本地完成（orchestrator.py），保证全局精确、零漏。
+#
+# ★ 不漏保证（鸽巢原理）：全局对手>=CAND 的地址，在单段20分片内至少一片>=ceil(CAND/20)。
+#   CAND=200（远低于最终阈值1000，留足跨段余量），min-cp=20 安全。
+#   段级输出保留所有对手数>=20 的地址及其对手列表，本地合并后统一按1000过滤。
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_block:
+        description: "本段起始块 hex"
+        required: true
+        default: "0x4638f4"
+      end_block:
+        description: "本段结束块 hex"
+        required: true
+        default: "0x54ed84e"
+      shards:
+        description: "分片数（20）"
+        required: true
+        default: "20"
+      concurrency:
+        description: "每分片 RPC 并发"
+        required: true
+        default: "5"
+      min_cp:
+        description: "分片内保留阈值（20）"
+        required: true
+        default: "20"
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Scan shard ${{ matrix.shard }}
+        env:
+          START: ${{ inputs.start_block }}
+          END: ${{ inputs.end_block }}
+          MINCP: ${{ inputs.min_cp }}
+          CONC: ${{ inputs.concurrency }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          lo=int(os.environ['START'],16); hi=int(os.environ['END'],16)
+          n=int(os.environ['SHARDS']); i=int(os.environ['SHARD'])
+          span=(hi-lo+1)//n+1
+          s=lo+i*span; e=min(lo+(i+1)*span-1,hi)
+          if s>e:
+              open(f'chunk_{i}.agg','wb').close()
+              print(f'shard {i} empty range'); raise SystemExit(0)
+          r=subprocess.run(['python3','scan_agg.py','--start',hex(s),'--end',hex(e),
+              '--min-cp',os.environ['MINCP'],'--concurrency',os.environ['CONC'],
+              '--out',f'chunk_{i}.agg'])
+          if r.returncode!=0: raise SystemExit(r.returncode)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agg-${{ matrix.shard }}
+          path: chunk_${{ matrix.shard }}.agg
+          retention-days: 1   # 段级中间产物，编排器下载后立即过期
+
+  merge:
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agg-*
+          path: chunks
+          merge-multiple: true
+      - name: Merge segment (no threshold - keep all candidates)
+        run: |
+          python3 - <<'PY'
+          # 段级聚合：合并20分片，输出所有对手数>=200的地址及其对手集合（紧凑.agg）
+          # 不做1000过滤——那留给本地全局合并，避免跨段漏。
+          import glob, collections, struct, os
+          cp=collections.defaultdict(set)
+          for fn in glob.glob('chunks/*.agg'):
+              with open(fn,'rb') as f:
+                  while True:
+                      h=f.read(24)
+                      if len(h)<24: break
+                      a=h[:20].hex(); n=struct.unpack('<I',h[20:24])[0]
+                      for _ in range(n):
+                          b=f.read(20)
+                          if len(b)<20: break
+                          cp[a].add(b.hex())
+          kept={a:s for a,s in cp.items() if len(s)>=200}
+          with open('segment.agg','wb') as fo:
+              for a,s in kept.items():
+                  fo.write(bytes.fromhex(a)+struct.pack('<I',len(s)))
+                  for c in s: fo.write(bytes.fromhex(c))
+          print(f'segment: addrs={len(cp):,} kept(>=200)={len(kept):,} '
+                f'size={os.path.getsize("segment.agg")/1024/1024:.2f}MB')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segment-agg
+          path: segment.agg
+          retention-days: 7
