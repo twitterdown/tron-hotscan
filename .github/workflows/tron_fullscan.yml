@@ -1,0 +1,96 @@
+name: TRON USDT Full Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      concurrency:
+        description: "RPC requests in flight per shard"
+        required: true
+        default: "5"
+      end_block:
+        description: "End block in hex. Leave blank to auto-detect latest (frozen for all shards)."
+        required: false
+        default: ""
+      window_blocks:
+        description: "Blocks to scan (default 200000 ~ 7 days; full chain will exceed 6h job limit + 500MB artifact)"
+        required: true
+        default: "200000"
+
+jobs:
+  # 先冻结一个块高，所有分片共用，避免各 job 取到不同 latest 导致边界错位/漏块
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      end_block: ${{ steps.calc.outputs.end_block }}
+      start_block: ${{ steps.calc.outputs.start_block }}
+    steps:
+      - id: calc
+        run: |
+          END="${{ inputs.end_block }}"
+          if [ -z "$END" ]; then
+            END=$(curl -s --max-time 30 -H "Content-Type: application/json" \
+              --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
+              https://api.trongrid.io/jsonrpc | python3 -c 'import sys,json;print(json.load(sys.stdin)["result"])')
+          fi
+          START=$((END - ${{ inputs.window_blocks }}))
+          [ "$START" -lt 0 ] && START=0
+          START_HEX=$(printf '0x%x' "$START")
+          echo "Frozen window: $START_HEX ~ $END"
+          echo "end_block=$END" >> $GITHUB_OUTPUT
+          echo "start_block=$START_HEX" >> $GITHUB_OUTPUT
+
+  scan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Scan shard ${{ matrix.shard }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          START_BLOCK: ${{ needs.prepare.outputs.start_block }}
+          END_BLOCK: ${{ needs.prepare.outputs.end_block }}
+          CONC: ${{ inputs.concurrency }}
+        run: |
+          python scan_chunk.py \
+            --shard "$SHARD" --shards 20 \
+            --start "$START_BLOCK" --end "$END_BLOCK" \
+            --concurrency "$CONC" --compact --out "chunk_${SHARD}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tron-chunk-${{ matrix.shard }}
+          path: chunk_${{ matrix.shard }}.gz
+          retention-days: 3
+
+  merge:
+    needs: scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tron-chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Merge chunks and count counterparties
+        run: |
+          python merge_chunks.py --glob 'chunks/*.gz' \
+            --out tron_hotwallet_full.csv --min-cp 1000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tron-hotwallet-final
+          path: tron_hotwallet_full.csv
+          retention-days: 30
